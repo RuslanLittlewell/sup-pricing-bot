@@ -2,11 +2,13 @@ package handler
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
@@ -19,10 +21,28 @@ import (
 )
 
 func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client, log zerolog.Logger, rend *renderer.Renderer) http.HandlerFunc {
+	secret := []byte(tg.WebhookSecret())
 	return func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), secret) != 1 {
+			log.Warn().Msg("telegram webhook: missing or wrong secret token")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
 		var update telegram.Update
 		if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+
+		handled, err := handlePaymentUpdate(pool, cfg, tg, update, log)
+		if err != nil {
+			log.Error().Err(err).Int("update_id", update.UpdateID).Msg("failed to process payment update, asking telegram to resend it")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if handled {
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 
@@ -63,7 +83,7 @@ func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client
 			ctx := context.Background()
 			if strings.HasPrefix(callback.Data, "lang:") {
 				lang := validBotLanguage(strings.TrimPrefix(callback.Data, "lang:"))
-				userID, err := ensureTelegramUser(ctx, pool, callback.From)
+				_, created, err := ensureTelegramUser(ctx, pool, callback.From)
 				if err != nil {
 					log.Error().Err(err).Msg("failed to create telegram user")
 					SendTelegramMessage(tg, callback.From.ID, tr(defaultBotLanguage, "account_prepare_failed"))
@@ -77,8 +97,11 @@ func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client
 					chatID = callback.From.ID
 				}
 				clearTelegramState(ctx, pool, chatID)
-				_ = userID
 				sendMainMenu(tg, chatID, lang, tr(lang, "language_saved"))
+				if created {
+					log.Info().Int64("user_id", callback.From.ID).Msg("new telegram user")
+					notifyNewUser(ctx, pool, tg, cfg, log, callback.From)
+				}
 				return
 			}
 
@@ -128,6 +151,10 @@ func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client
 			sendLanguageMenu(tg, from.ID)
 		case text == "/help":
 			SendTelegramMessage(tg, from.ID, tr(lang, "help"))
+		case text == "/terms":
+			SendTelegramMessage(tg, from.ID, tr(lang, "terms"))
+		case text == "/paysupport" || text == "/support":
+			SendTelegramMessage(tg, from.ID, tr(lang, "paysupport"))
 		case text == "/list" || strings.EqualFold(strings.TrimSpace(text), "посмотреть мои трекеры") || strings.EqualFold(strings.TrimSpace(text), "my trackers") || strings.EqualFold(strings.TrimSpace(text), "moje trackery"):
 			handleListTrackers(ctx, pool, tg, from.ID, userID, lang, log)
 		case strings.HasPrefix(text, "/add "):
@@ -147,7 +174,7 @@ func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client
 			handleSuccessfulTrackerHistory(ctx, pool, tg, from.ID, userID, lang, log)
 		case isButtonLabel(text, "button_plans"):
 			clearTelegramState(ctx, pool, from.ID)
-			sendPlansMenu(ctx, pool, tg, from.ID, userID, lang)
+			sendPlansMenu(ctx, pool, cfg, tg, from.ID, userID, lang, log)
 		case isButtonLabel(text, "button_instruction"):
 			SendTelegramMessage(tg, from.ID, tr(lang, "help"))
 		case handleTrackerDialog(ctx, pool, tg, from.ID, userID, lang, text, log, rend, cfg):
@@ -155,6 +182,31 @@ func TelegramWebhook(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client
 		default:
 			SendTelegramMessage(tg, from.ID, tr(lang, "send_link_or_help"))
 		}
+	}
+}
+
+// handlePaymentUpdate processes the Telegram Stars updates and reports whether update was
+// one. Unlike everything else in TelegramWebhook they are handled before Telegram gets its
+// 200 and before the update_id is recorded: if saving a payment fails, the error response
+// makes Telegram deliver it again instead of the user paying for nothing. Each handler is
+// safe to run twice for the same update.
+func handlePaymentUpdate(pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client, update telegram.Update, log zerolog.Logger) (handled bool, err error) {
+	// Not the request's context: a dropped connection must not interrupt a payment.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	switch {
+	case update.PreCheckoutQuery != nil:
+		answerPreCheckout(ctx, pool, cfg, tg, update.PreCheckoutQuery, log)
+		return true, nil
+	case update.Message != nil && update.Message.SuccessfulPayment != nil:
+		return true, handleSuccessfulPayment(ctx, pool, cfg, tg, update.Message.From, update.Message.SuccessfulPayment, log)
+	case update.Message != nil && update.Message.RefundedPayment != nil:
+		return true, handleRefundedPayment(ctx, pool, tg, update.Message.RefundedPayment, log)
+	case update.Subscription != nil:
+		return true, handleSubscriptionUpdate(ctx, pool, cfg, update.Subscription, log)
+	default:
+		return false, nil
 	}
 }
 
@@ -252,7 +304,7 @@ func handleTelegramCallback(ctx context.Context, pool *pgxpool.Pool, tg *telegra
 		sendLanguageMenu(tg, chatID)
 	case data == "menu:plans":
 		clearTelegramState(ctx, pool, chatID)
-		sendPlansMenu(ctx, pool, tg, chatID, userID, lang)
+		sendPlansMenu(ctx, pool, cfg, tg, chatID, userID, lang, log)
 	case strings.HasPrefix(data, "plan:"):
 		SendTelegramMessage(tg, chatID, tr(lang, "plan_free_active"))
 	case data == "activate_trial":
@@ -263,7 +315,11 @@ func handleTelegramCallback(ctx context.Context, pool *pgxpool.Pool, tg *telegra
 			return
 		}
 		if !activated {
-			SendTelegramMessage(tg, chatID, tr(lang, "trial_already_used"))
+			key := "trial_already_used"
+			if !hasUsedTrial(ctx, pool, userID) {
+				key = "trial_not_needed"
+			}
+			SendTelegramMessage(tg, chatID, tr(lang, key))
 			return
 		}
 		// Trial grants Basic-tier limits — bring the user's existing trackers onto the
@@ -417,25 +473,29 @@ func handleTelegramCallback(ctx context.Context, pool *pgxpool.Pool, tg *telegra
 	}
 }
 
-func ensureTelegramUser(ctx context.Context, pool *pgxpool.Pool, from telegram.User) (string, error) {
+// ensureTelegramUser returns the user behind a Telegram account, creating it on first
+// contact. created is true for exactly one caller, even if two updates race.
+func ensureTelegramUser(ctx context.Context, pool *pgxpool.Pool, from telegram.User) (userID string, created bool, err error) {
 	if userID, err := getUserIDByTelegramID(ctx, pool, from.ID); err == nil {
-		return userID, nil
+		return userID, false, nil
 	}
 
-	userID := fmt.Sprintf("tg_%d", from.ID)
+	userID = fmt.Sprintf("tg_%d", from.ID)
 	name := from.FirstName
 	if name == "" && from.Username != nil {
 		name = *from.Username
 	}
 	email := fmt.Sprintf("%s@telegram.local", userID)
 
-	_, err := pool.Exec(ctx, `
+	// xmax is 0 only on a freshly inserted row, never on one ON CONFLICT updated.
+	err = pool.QueryRow(ctx, `
 		INSERT INTO "user" (id, name, email, email_verified)
 		VALUES ($1, $2, $3, true)
 		ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
-	`, userID, name, email)
+		RETURNING xmax = 0
+	`, userID, name, email).Scan(&created)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	_, err = pool.Exec(ctx, `
@@ -444,7 +504,7 @@ func ensureTelegramUser(ctx context.Context, pool *pgxpool.Pool, from telegram.U
 		ON CONFLICT (telegram_id) DO UPDATE SET user_id = $1, telegram_username = $3
 	`, userID, from.ID, from.Username)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	_, _ = pool.Exec(ctx, `
@@ -453,5 +513,5 @@ func ensureTelegramUser(ctx context.Context, pool *pgxpool.Pool, from telegram.U
 		ON CONFLICT (user_id) DO NOTHING
 	`, userID)
 
-	return userID, nil
+	return userID, created, nil
 }

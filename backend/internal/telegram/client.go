@@ -2,6 +2,9 @@ package telegram
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,8 +14,11 @@ import (
 	"time"
 )
 
+const defaultAPIURL = "https://api.telegram.org"
+
 type Client struct {
 	token  string
+	apiURL string
 	client *http.Client
 }
 
@@ -24,7 +30,9 @@ type SendMessageRequest struct {
 }
 
 type SetWebhookRequest struct {
-	URL string `json:"url"`
+	URL            string   `json:"url"`
+	SecretToken    string   `json:"secret_token"`
+	AllowedUpdates []string `json:"allowed_updates"`
 }
 
 type BotCommand struct {
@@ -38,16 +46,20 @@ type SetMyCommandsRequest struct {
 }
 
 type Update struct {
-	UpdateID      int            `json:"update_id"`
-	Message       *Message       `json:"message,omitempty"`
-	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+	UpdateID         int                  `json:"update_id"`
+	Message          *Message             `json:"message,omitempty"`
+	CallbackQuery    *CallbackQuery       `json:"callback_query,omitempty"`
+	PreCheckoutQuery *PreCheckoutQuery    `json:"pre_checkout_query,omitempty"`
+	Subscription     *SubscriptionUpdated `json:"subscription,omitempty"`
 }
 
 type Message struct {
-	MessageID int    `json:"message_id"`
-	Text      string `json:"text"`
-	From      User   `json:"from"`
-	Chat      Chat   `json:"chat"`
+	MessageID         int                `json:"message_id"`
+	Text              string             `json:"text"`
+	From              User               `json:"from"`
+	Chat              Chat               `json:"chat"`
+	SuccessfulPayment *SuccessfulPayment `json:"successful_payment,omitempty"`
+	RefundedPayment   *RefundedPayment   `json:"refunded_payment,omitempty"`
 }
 
 type Chat struct {
@@ -66,6 +78,8 @@ type User struct {
 	Username  *string `json:"username"`
 	FirstName string  `json:"first_name"`
 	LastName  *string `json:"last_name"`
+	// LanguageCode is the language of the user's Telegram app, not the one picked in the bot.
+	LanguageCode string `json:"language_code"`
 }
 
 type APIResponse struct {
@@ -75,8 +89,14 @@ type APIResponse struct {
 }
 
 func NewClient(token string) *Client {
+	return NewClientWithURL(token, defaultAPIURL)
+}
+
+// NewClientWithURL points the client at another Bot API host, e.g. a test server.
+func NewClientWithURL(token, apiURL string) *Client {
 	return &Client{
-		token: token,
+		token:  token,
+		apiURL: apiURL,
 		client: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -84,7 +104,7 @@ func NewClient(token string) *Client {
 }
 
 func (c *Client) BaseURL() string {
-	return fmt.Sprintf("https://api.telegram.org/bot%s", c.token)
+	return fmt.Sprintf("%s/bot%s", c.apiURL, c.token)
 }
 
 func (c *Client) SendMessage(chatID int64, text string) error {
@@ -362,30 +382,27 @@ func (c *Client) AnswerCallbackQuery(callbackID string) error {
 	return nil
 }
 
+// webhookUpdates lists every update type the bot handles. It is always sent explicitly:
+// when omitted, Telegram silently keeps whatever list an earlier setWebhook call left
+// behind, and a list without pre_checkout_query would make every payment time out.
+var webhookUpdates = []string{"message", "callback_query", "pre_checkout_query", "subscription"}
+
+// WebhookSecret is the value Telegram echoes back in X-Telegram-Bot-Api-Secret-Token on
+// every webhook request, proving the update came from Telegram. Without it, anyone who
+// knows the webhook URL could post a made-up successful_payment and get a paid plan. It is
+// derived from the bot token, so there is no separate secret to configure or forget.
+func (c *Client) WebhookSecret() string {
+	mac := hmac.New(sha256.New, []byte(c.token))
+	mac.Write([]byte("telegram-webhook"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (c *Client) SetWebhook(url string) error {
-	body := SetWebhookRequest{URL: url}
-	data, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("marshal webhook: %w", err)
-	}
-
-	resp, err := c.client.Post(c.BaseURL()+"/setWebhook", "application/json", bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("set webhook: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	var apiResp APIResponse
-	if err := json.Unmarshal(respBody, &apiResp); err != nil {
-		return fmt.Errorf("parse response: %w", err)
-	}
-
-	if !apiResp.Ok {
-		return fmt.Errorf("set webhook failed: %s", apiResp.Description)
-	}
-
-	return nil
+	return c.call("setWebhook", SetWebhookRequest{
+		URL:            url,
+		SecretToken:    c.WebhookSecret(),
+		AllowedUpdates: webhookUpdates,
+	}, nil)
 }
 
 func (c *Client) SetMyCommands(commands []BotCommand, languageCode string) error {

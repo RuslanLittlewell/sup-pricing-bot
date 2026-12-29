@@ -1,0 +1,27 @@
+Port 2222
+HostKey /keys/ssh_host_ed25519_key
+AuthorizedKeysFile /etc/ssh/phone_authorized_keys
+
+AllowUsers phone
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+MaxAuthTries 3
+LoginGraceTime 20
+
+# The only thing a client may do is publish its proxy on port 1080.
+AllowTcpForwarding remote
+GatewayPorts clientspecified
+PermitListen 0.0.0.0:1080
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+ForceCommand /sbin/nologin
+
+# Free port 1080 within a minute after the phone loses its connection, so that it can
+# take the port again when it reconnects.
+ClientAliveInterval 20
+ClientAliveCountMax 2

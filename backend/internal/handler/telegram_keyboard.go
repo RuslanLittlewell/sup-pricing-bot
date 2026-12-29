@@ -6,7 +6,9 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
 
+	"github.com/littlewell/price-tracker/internal/config"
 	"github.com/littlewell/price-tracker/internal/telegram"
 )
 
@@ -89,16 +91,13 @@ func sendMainMenu(tg *telegram.Client, chatID int64, lang, text string) {
 	_ = tg.SendMessageWithMarkup(chatID, text, mainMenuReplyKeyboard(lang))
 }
 
-// tributeSubscriptionURL maps a paid plan code to its Tribute Mini App subscription
-// link (opens Telegram's built-in Tribute app to the specific product/tier).
-var tributeSubscriptionURL = map[string]string{
-	"basic": "https://t.me/tribute/app?startapp=sZIM",
-	"pro":   "https://t.me/tribute/app?startapp=sZIL",
-}
-
-func sendPlansMenu(ctx context.Context, pool *pgxpool.Pool, tg *telegram.Client, chatID int64, userID, lang string) {
+func sendPlansMenu(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, tg *telegram.Client, chatID int64, userID, lang string, log zerolog.Logger) {
 	currentPlan := getPlanLimits(ctx, pool, userID).code
 	trialUsed := hasUsedTrial(ctx, pool, userID)
+	sub, err := getSubscription(ctx, pool, userID, false)
+	if err != nil {
+		log.Error().Err(err).Str("user_id", userID).Msg("failed to read subscription for the plans menu")
+	}
 
 	plans := []struct {
 		code, nameKey, taglineKey, trackersKey, frequencyKey string
@@ -114,24 +113,39 @@ func sendPlansMenu(ctx context.Context, pool *pgxpool.Pool, tg *telegram.Client,
 		if p.frequencyKey != "" {
 			text += "\n⚡ " + tr(lang, p.frequencyKey)
 		}
+		price, paid := starsPrice(cfg, p.code)
+		if paid {
+			text += "\n⭐ " + fmt.Sprintf(tr(lang, "plan_price"), price)
+		}
 
 		var rows [][]inlineButton
 		switch {
 		case p.code == currentPlan:
 			// Mark the active plan and omit its "Activate" button — nothing to activate.
 			text += "\n\n<b>" + tr(lang, "plan_current") + "</b>"
-		case p.code == "free":
-			// Free is the default everyone always has — nothing to activate, ever.
+			if paid && sub.planCode == p.code && sub.expiresAt != nil {
+				key := "plan_ends_on"
+				if sub.status == "active" && sub.chargeID != "" {
+					key = "plan_renews_on"
+				}
+				text += "\n" + fmt.Sprintf(tr(lang, key), formatDate(*sub.expiresAt))
+			}
+		case planRank[p.code] < planRank[currentPlan]:
+			// Free is what everyone falls back to on their own, and buying a plan below the
+			// current one would only take limits away.
 		case p.code == "trial" && trialUsed:
 			text += "\n\n" + tr(lang, "plan_trial_used")
-		default:
-			activateBtn := button(tr(lang, "button_activate"), "plan:"+p.code)
-			if url, ok := tributeSubscriptionURL[p.code]; ok {
-				activateBtn = linkButton(tr(lang, "button_activate"), url)
-			} else if p.code == "trial" {
-				activateBtn = button(tr(lang, "button_activate"), "activate_trial")
+		case p.code == "trial":
+			rows = append(rows, []inlineButton{button(tr(lang, "button_activate"), "activate_trial")})
+		case paid:
+			link, err := starsInvoiceLink(tg, lang, p.code, price)
+			if err != nil {
+				log.Error().Err(err).Str("plan", p.code).Msg("failed to create stars invoice link")
+				text += "\n\n" + tr(lang, "payment_unavailable")
+				break
 			}
-			rows = append(rows, []inlineButton{activateBtn})
+			text += "\n\n<i>" + tr(lang, "plan_payment_note") + "</i>"
+			rows = append(rows, []inlineButton{linkButton(fmt.Sprintf(tr(lang, "button_pay"), price), link)})
 		}
 		if i == len(plans)-1 {
 			rows = append(rows, []inlineButton{button(tr(lang, "button_back"), "menu:back")})

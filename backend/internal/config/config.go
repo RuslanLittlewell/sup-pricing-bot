@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 type Config struct {
@@ -23,11 +24,17 @@ type Config struct {
 	AppURL     string
 	CORSOrigin string
 
-	TributeAPIKey              string
-	TributeDigitalAPIKey       string
-	TributeDigitalWebhookURL   string
-	TributeBasicSubscriptionID int64
-	TributeProSubscriptionID   int64
+	// AdminTelegramIDs are the Telegram accounts told about new users and payment problems.
+	AdminTelegramIDs []int64
+
+	// Prices of a 30-day subscription, in Telegram Stars.
+	StarsPriceBasic int
+	StarsPricePro   int
+
+	// PhoneProxyAddress and PhoneProxyPassword describe the owner's Android phone acting as
+	// a residential proxy (phone-proxy/). An empty password means there is no phone.
+	PhoneProxyAddress  string
+	PhoneProxyPassword string
 }
 
 func Load() *Config {
@@ -48,11 +55,13 @@ func Load() *Config {
 		AppURL:          getEnv("APP_URL", "http://localhost:3000"),
 		CORSOrigin:      getEnv("CORS_ORIGIN", "http://localhost:3000"),
 
-		TributeAPIKey:              getEnv("TRIBUTE_API_KEY", ""),
-		TributeDigitalAPIKey:       getEnv("TRIBUTE_DIGITAL_API_KEY", ""),
-		TributeDigitalWebhookURL:   getEnv("TRIBUTE_DIGITAL_WEBHOOK_URL", ""),
-		TributeBasicSubscriptionID: getEnvInt64("TRIBUTE_BASIC_SUBSCRIPTION_ID", 0),
-		TributeProSubscriptionID:   getEnvInt64("TRIBUTE_PRO_SUBSCRIPTION_ID", 0),
+		AdminTelegramIDs: getEnvInt64List("ADMIN_TELEGRAM_IDS"),
+
+		StarsPriceBasic: getEnvInt("STARS_PRICE_BASIC", 250),
+		StarsPricePro:   getEnvInt("STARS_PRICE_PRO", 500),
+
+		PhoneProxyAddress:  getEnv("PHONE_PROXY_ADDRESS", "phone-gateway:1080"),
+		PhoneProxyPassword: getEnv("PHONE_PROXY_PASSWORD", ""),
 	}
 	return cfg
 }
@@ -73,11 +82,13 @@ func getEnvInt(key string, fallback int) int {
 	return fallback
 }
 
-func getEnvInt64(key string, fallback int64) int64 {
-	if v := os.Getenv(key); v != "" {
-		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return i
+// getEnvInt64List parses a comma-separated list of integers, skipping entries that aren't.
+func getEnvInt64List(key string) []int64 {
+	var out []int64
+	for _, part := range strings.Split(os.Getenv(key), ",") {
+		if i, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
+			out = append(out, i)
 		}
 	}
-	return fallback
+	return out
 }

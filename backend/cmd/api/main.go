@@ -30,6 +30,8 @@ var botCommands = map[string][]telegram.BotCommand{
 		{Command: "history", Description: "Show price history"},
 		{Command: "lang", Description: "Change language"},
 		{Command: "help", Description: "How to use the bot"},
+		{Command: "paysupport", Description: "Payment support"},
+		{Command: "terms", Description: "Terms of the paid plans"},
 	},
 	"ru": {
 		{Command: "start", Description: "Запустить бота / выбрать язык"},
@@ -38,6 +40,8 @@ var botCommands = map[string][]telegram.BotCommand{
 		{Command: "history", Description: "История изменения цены"},
 		{Command: "lang", Description: "Сменить язык"},
 		{Command: "help", Description: "Как пользоваться ботом"},
+		{Command: "paysupport", Description: "Поддержка по оплате"},
+		{Command: "terms", Description: "Условия платных тарифов"},
 	},
 	"pl": {
 		{Command: "start", Description: "Uruchom bota / wybierz język"},
@@ -46,7 +50,24 @@ var botCommands = map[string][]telegram.BotCommand{
 		{Command: "history", Description: "Historia zmian ceny"},
 		{Command: "lang", Description: "Zmień język"},
 		{Command: "help", Description: "Jak korzystać z bota"},
+		{Command: "paysupport", Description: "Pomoc w sprawie płatności"},
+		{Command: "terms", Description: "Warunki płatnych planów"},
 	},
+}
+
+// registerWebhook retries until Telegram accepts the webhook. The handler rejects updates
+// without the secret token this call sets, so the bot stays silent until it succeeds;
+// updates rejected meanwhile are resent by Telegram.
+func registerWebhook(tg *telegram.Client, url string, log zerolog.Logger) {
+	for delay := 2 * time.Second; ; delay = min(delay*2, time.Minute) {
+		err := tg.SetWebhook(url)
+		if err == nil {
+			log.Info().Str("url", url).Msg("telegram webhook configured")
+			return
+		}
+		log.Error().Err(err).Str("url", url).Dur("retry_in", delay).Msg("failed to set telegram webhook")
+		time.Sleep(delay)
+	}
 }
 
 func main() {
@@ -63,11 +84,10 @@ func main() {
 		log.Warn().Err(err).Msg("telegram bot connection failed (set TELEGRAM_BOT_TOKEN)")
 	}
 	if cfg.TelegramWebhook != "" {
-		if err := tg.SetWebhook(cfg.TelegramWebhook); err != nil {
-			log.Warn().Err(err).Str("url", cfg.TelegramWebhook).Msg("failed to set telegram webhook")
-		} else {
-			log.Info().Str("url", cfg.TelegramWebhook).Msg("telegram webhook configured")
-		}
+		go registerWebhook(tg, cfg.TelegramWebhook, log)
+	}
+	if len(cfg.AdminTelegramIDs) == 0 {
+		log.Warn().Msg("admin notifications disabled: set ADMIN_TELEGRAM_IDS")
 	}
 
 	if err := tg.SetMyCommands(botCommands["en"], ""); err != nil {
@@ -125,11 +145,8 @@ func main() {
 	r.Route("/api", func(r chi.Router) {
 		r.Use(handler.RateLimit())
 
-		// Telegram webhook (no auth required)
+		// Telegram webhook, authenticated by the secret token set in registerWebhook
 		r.Post("/telegram/webhook", handler.TelegramWebhook(pool, cfg, tg, log, rend))
-
-		// Tribute webhook — authenticated via trbt-signature header, not session auth
-		r.Post("/tribute/webhook", handler.TributeWebhook(pool, cfg, log))
 
 		// Local admin dashboard (admin/) — reachable remotely without an SSH tunnel,
 		// authenticated via HTTP Basic Auth instead of a session cookie.

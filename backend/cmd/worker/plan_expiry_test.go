@@ -113,7 +113,7 @@ func TestExpireTrialsDowngradesAndCompletesSurplus(t *testing.T) {
 	seedTrialUser(t, pool, "tg_expired", time.Now().Add(-time.Hour),
 		"a-oldest", "b", "c", "d", "e", "f", "g-newest")
 
-	expireTrials(ctx, pool, zerolog.Nop())
+	expirePlans(ctx, pool, zerolog.Nop())
 
 	code, status := planCodeOf(t, pool, "tg_expired")
 	if code != "free" || status != "expired" {
@@ -155,9 +155,9 @@ func TestExpireTrialsIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	seedTrialUser(t, pool, "tg_twice", time.Now().Add(-time.Hour), "a", "b", "c", "d", "e")
 
-	expireTrials(ctx, pool, zerolog.Nop())
-	expireTrials(ctx, pool, zerolog.Nop())
-	expireTrials(ctx, pool, zerolog.Nop())
+	expirePlans(ctx, pool, zerolog.Nop())
+	expirePlans(ctx, pool, zerolog.Nop())
+	expirePlans(ctx, pool, zerolog.Nop())
 
 	if got := len(activeTrackerTitles(t, pool, "tg_twice")); got != 3 {
 		t.Fatalf("active = %d, want 3", got)
@@ -176,7 +176,7 @@ func TestExpireTrialsLeavesLiveTrialAlone(t *testing.T) {
 	pool := newTrialTestPool(t)
 	seedTrialUser(t, pool, "tg_live", time.Now().Add(72*time.Hour), "a", "b", "c", "d", "e")
 
-	expireTrials(context.Background(), pool, zerolog.Nop())
+	expirePlans(context.Background(), pool, zerolog.Nop())
 
 	if code, status := planCodeOf(t, pool, "tg_live"); code != "trial" || status != "active" {
 		t.Fatalf("plan = %s/%s, want trial/active", code, status)
@@ -198,7 +198,7 @@ func TestExpireTrialsLeavesLapsedPaidPlanAlone(t *testing.T) {
 	}
 	seedTrialUser(t, pool, "tg_other", time.Now().Add(-time.Hour), "x", "y", "z", "w")
 
-	expireTrials(ctx, pool, zerolog.Nop())
+	expirePlans(ctx, pool, zerolog.Nop())
 
 	// A lapsed paid plan may just be a webhook running late — never complete its trackers.
 	if code, _ := planCodeOf(t, pool, "tg_paid"); code != "pro" {
@@ -213,7 +213,7 @@ func TestExpireTrialsKeepsTrialUsedSoItCannotRestart(t *testing.T) {
 	pool := newTrialTestPool(t)
 	seedTrialUser(t, pool, "tg_used", time.Now().Add(-time.Hour), "a")
 
-	expireTrials(context.Background(), pool, zerolog.Nop())
+	expirePlans(context.Background(), pool, zerolog.Nop())
 
 	var used bool
 	if err := pool.QueryRow(context.Background(),
@@ -229,7 +229,7 @@ func TestExpireTrialsUnderLimitCompletesNothing(t *testing.T) {
 	pool := newTrialTestPool(t)
 	seedTrialUser(t, pool, "tg_small", time.Now().Add(-time.Hour), "a", "b")
 
-	expireTrials(context.Background(), pool, zerolog.Nop())
+	expirePlans(context.Background(), pool, zerolog.Nop())
 
 	if got := len(activeTrackerTitles(t, pool, "tg_small")); got != 2 {
 		t.Fatalf("active = %d, want 2 — nothing to trim under the limit", got)
@@ -241,5 +241,60 @@ func TestExpireTrialsUnderLimitCompletesNothing(t *testing.T) {
 	}
 	if notifs != 0 {
 		t.Fatalf("notifications = %d, want 0 — no tracker was stopped", notifs)
+	}
+}
+
+func TestExpirePlansEndsPaidPlans(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		lapsedFor    time.Duration
+		ends         bool
+	}{
+		{"renewal may still arrive", "active", 48 * time.Hour, false},
+		{"failed renewal may be topped up", "failed", 48 * time.Hour, false},
+		{"grace period is over", "active", 73 * time.Hour, true},
+		{"cancelled has no renewal to wait for", "cancelled", time.Hour, true},
+		{"refunded", "refunded", time.Minute, true},
+		{"cancelled but still paid for", "cancelled", -time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTrialTestPool(t)
+			ctx := context.Background()
+			seedTrialUser(t, pool, "tg_paid", time.Now(), "a", "b", "c", "d", "e")
+			if _, err := pool.Exec(ctx, `
+				UPDATE user_plans SET plan_code = 'pro', status = $1, expires_at = $2, stars_charge_id = 'charge'
+				WHERE user_id = 'tg_paid'
+			`, tc.status, time.Now().Add(-tc.lapsedFor)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE trackers SET check_interval_minutes = 60`); err != nil {
+				t.Fatal(err)
+			}
+
+			expirePlans(ctx, pool, zerolog.Nop())
+
+			wantPlan, wantActive, wantInterval, wantNotifs := "pro", 5, 60, 0
+			if tc.ends {
+				wantPlan, wantActive, wantInterval, wantNotifs = "free", 3, 300, 2
+			}
+			if code, _ := planCodeOf(t, pool, "tg_paid"); code != wantPlan {
+				t.Errorf("plan = %s, want %s", code, wantPlan)
+			}
+			if got := len(activeTrackerTitles(t, pool, "tg_paid")); got != wantActive {
+				t.Errorf("active trackers = %d, want %d", got, wantActive)
+			}
+			var interval, notifs int
+			var chargeID string
+			if err := pool.QueryRow(ctx, `
+				SELECT (SELECT max(check_interval_minutes) FROM trackers WHERE status = 'active'),
+				       (SELECT count(*) FROM notifications WHERE type = 'plan_expired'),
+				       (SELECT stars_charge_id FROM user_plans)
+			`).Scan(&interval, &notifs, &chargeID); err != nil {
+				t.Fatal(err)
+			}
+			if interval != wantInterval || notifs != wantNotifs || chargeID != "charge" {
+				t.Errorf("interval = %d, notifications = %d, charge = %q; want %d, %d, charge", interval, notifs, chargeID, wantInterval, wantNotifs)
+			}
+		})
 	}
 }

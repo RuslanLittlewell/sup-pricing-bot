@@ -151,6 +151,19 @@ func (s *Store) AddManual(ctx context.Context, entries []ManualEntry) error {
 	return nil
 }
 
+// AddAndCheck adds entry like AddManual and checks right away whether it works.
+func (s *Store) AddAndCheck(ctx context.Context, entry ManualEntry) (alive bool, err error) {
+	if err := s.AddManual(ctx, []ManualEntry{entry}); err != nil {
+		return false, err
+	}
+	var id string
+	if err := s.pool.QueryRow(ctx, `SELECT id FROM proxies WHERE address = $1`, entry.Address).Scan(&id); err != nil {
+		return false, err
+	}
+	_, alive, err = s.CheckOne(ctx, id)
+	return alive, err
+}
+
 func normalizeNetworkType(value string) string {
 	switch value {
 	case "residential", "mobile", "datacenter":

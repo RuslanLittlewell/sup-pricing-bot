@@ -151,6 +151,11 @@ var Migrations = []Migration{
 		Description: "add proxy network classification metadata",
 		SQL:         migrationV27,
 	},
+	{
+		Version:     28,
+		Description: "record Telegram Stars payments and the subscription behind each paid plan",
+		SQL:         migrationV28,
+	},
 }
 
 const migrationV1 = `
@@ -660,6 +665,29 @@ ALTER TABLE proxies DROP CONSTRAINT IF EXISTS proxies_network_type_check;
 ALTER TABLE proxies ADD CONSTRAINT proxies_network_type_check
     CHECK (network_type IN ('residential', 'mobile', 'datacenter', 'unknown'));
 CREATE INDEX IF NOT EXISTS idx_proxies_network_type ON proxies(network_type);
+`
+
+const migrationV28 = `
+-- One row per Telegram Stars charge, including automatic renewals. The charge id is what
+-- Telegram needs for a refund, and as the primary key it makes a redelivered payment
+-- update a no-op. Rows outlive the user they belong to: they are the record for disputes.
+CREATE TABLE IF NOT EXISTS star_payments (
+    telegram_payment_charge_id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES "user"(id) ON DELETE SET NULL,
+    telegram_id BIGINT NOT NULL,
+    plan_code TEXT NOT NULL,
+    stars INT NOT NULL,
+    is_renewal BOOLEAN NOT NULL,
+    plan_expires_at TIMESTAMPTZ NOT NULL,
+    refunded_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_star_payments_user_id ON star_payments(user_id);
+
+-- The charge that started the user's current Stars subscription, needed to stop it from
+-- renewing when they move to another plan.
+ALTER TABLE user_plans ADD COLUMN IF NOT EXISTS stars_charge_id TEXT;
 `
 
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool, logger zerolog.Logger) error {

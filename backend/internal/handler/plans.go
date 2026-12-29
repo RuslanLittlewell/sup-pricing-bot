@@ -62,7 +62,8 @@ func hasUsedTrial(ctx context.Context, pool *pgxpool.Pool, userID string) bool {
 // activateTrial upgrades the user to Trial (Basic-equivalent limits for trialDuration),
 // but only the first time — trial_used = false is enforced in the UPDATE's WHERE clause so
 // a user can never re-activate it, even after their trial plan has since expired back to
-// Free. Returns ok=false (no error) when the trial was already used.
+// Free. It never replaces a plan the user is paying for. Returns ok=false (no error) when
+// the trial was already used or isn't needed.
 func activateTrial(ctx context.Context, pool *pgxpool.Pool, userID string) (ok bool, err error) {
 	var returnedID string
 	err = pool.QueryRow(ctx, `
@@ -75,6 +76,8 @@ func activateTrial(ctx context.Context, pool *pgxpool.Pool, userID string) (ok b
 			trial_used = true,
 			updated_at = now()
 		WHERE user_plans.trial_used = false
+		  AND NOT (user_plans.plan_code IN ('basic', 'pro', 'admin')
+		           AND (user_plans.expires_at IS NULL OR user_plans.expires_at > now()))
 		RETURNING user_id
 	`, userID).Scan(&returnedID)
 	if err != nil {
