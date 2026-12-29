@@ -156,6 +156,10 @@ var Migrations = []Migration{
 		Description: "record Telegram Stars payments and the subscription behind each paid plan",
 		SQL:         migrationV28,
 	},
+	{Version: 29, Description: "hold unconfirmed price changes outside price history", SQL: `
+ ALTER TABLE trackers ADD COLUMN IF NOT EXISTS pending_price NUMERIC(14,2);
+ ALTER TABLE trackers ADD COLUMN IF NOT EXISTS pending_price_at TIMESTAMPTZ;
+ `},
 }
 
 const migrationV1 = `

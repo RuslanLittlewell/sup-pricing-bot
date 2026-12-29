@@ -14,6 +14,7 @@ import (
 	"github.com/littlewell/price-tracker/internal/extractor"
 	"github.com/littlewell/price-tracker/internal/proxypool"
 	"github.com/littlewell/price-tracker/internal/renderer"
+	"github.com/littlewell/price-tracker/internal/security"
 	"github.com/littlewell/price-tracker/internal/shops"
 	"github.com/littlewell/price-tracker/internal/telegram"
 )
@@ -692,8 +693,24 @@ func handleAddTracker(ctx context.Context, pool *pgxpool.Pool, tg *telegram.Clie
 	if !enforceTrackerLimit(ctx, pool, tg, chatID, userID, lang, log) {
 		return
 	}
+	if result := extractor.HMPrice(ctx, url); result != nil {
+		finishAddTracker(ctx, pool, tg, chatID, userID, lang, url, "", result, log)
+		return
+	}
 	fetcher := extractor.NewPageFetcher(rend, cookiesFile, proxyURL, proxypool.NewStore(pool))
 	body, fetchMethod, err := fetcher.Fetch(url)
+	if result := extractor.DiscoverProduct(renderer.PriceData{HTML: body}, url, nil); result != nil {
+		finishAddTracker(ctx, pool, tg, chatID, userID, lang, url, fetchMethod, result, log)
+		return
+	}
+	if rend != nil && security.ValidateURL(url) == nil && (err != nil || !extractor.HasStructuredPrice(body, url)) {
+		if data, e := rend.RenderPrices(ctx, url); e == nil {
+			if result := extractor.DiscoverProduct(data, url, nil); result != nil {
+				finishAddTracker(ctx, pool, tg, chatID, userID, lang, url, extractor.FetchMethodRender, result, log)
+				return
+			}
+		}
+	}
 	if err != nil {
 		if fallback := extractor.NewSearchFallback(proxypool.NewStore(pool)); fallback != nil {
 			notifyStillSearching(tg, chatID, 0, lang)

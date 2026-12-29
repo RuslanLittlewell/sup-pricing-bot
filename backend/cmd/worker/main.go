@@ -550,14 +550,43 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 
 	log.Info().Str("tracker_id", id).Str("url", url).Msg("checking tracker")
 
-	newPrice, newCurrency, stockStatus, extractionMethod, fetchMethod, err := extractTrackerPrice(ctx, rend, fetcher, attr, generic, searchFallback, url, extractionRuleJSON, currency, currentPrice)
+	var review priceReview
+	newPrice, newCurrency, stockStatus, extractionMethod, fetchMethod, err := extractTrackerPrice(&review, ctx, rend, fetcher, attr, generic, searchFallback, url, extractionRuleJSON, currency, currentPrice)
+	if err == nil && currency != "" && newCurrency != "" && !strings.EqualFold(currency, newCurrency) {
+		err = fmt.Errorf("tracker currency mismatch: %s vs %s", currency, newCurrency)
+	}
+	if err == nil && currentPrice != nil && priceCents(*currentPrice) != priceCents(newPrice) && needsReview(extractionMethod) {
+		var approved bool
+		approved, err = review.approve(ctx, pool, fetcher, id, url, extractionMethod, newCurrency, newPrice)
+		if err == nil && !approved {
+			log.Info().Str("tracker_id", id).Msg("waiting for another price observation")
+			return
+		}
+	}
 	if err != nil {
 		log.Error().Err(err).Str("tracker_id", id).Msg("extraction failed")
 		handleExtractionError(ctx, pool, id, err.Error(), consecutiveErrors, checkInterval, manualCheck, log)
 		return
 	}
 
-	pool.Exec(ctx, `
+	if err := persistPrice(ctx, pool, id, extractionRuleJSON, review.rule, newPrice, newCurrency, stockStatus, extractionMethod, fetchMethod, currentPrice, previousPrice, checkInterval, manualCheck); err != nil {
+		log.Error().Err(err).Str("tracker_id", id).Msg("failed to persist price check")
+		return
+	}
+
+	// stockStatus/stock_points above are just incidental telemetry — most price
+	// extractors (JSON-LD in particular) read an availability field alongside price
+	// whether the user asked for it or not. This is a price tracker: deliberately not
+	// comparing against previous_stock_status here, unlike processStockTracker, so a
+	// user who only asked to track price never gets a "back in stock" notification.
+	log.Info().Str("tracker_id", id).Float64("price", newPrice).Msg("tracker checked successfully")
+}
+
+func persistPrice(ctx context.Context, pool *pgxpool.Pool, id string, extractionRuleJSON []byte, learned json.RawMessage, newPrice float64, newCurrency, stockStatus, extractionMethod, fetchMethod string, currentPrice, previousPrice *float64, checkInterval int, manualCheck bool) error {
+	// pgx executes this batch in one implicit transaction. The learned rule,
+	// price history and notification must commit together.
+	var batch pgx.Batch
+	batch.Queue(`
 		INSERT INTO price_points (id, tracker_id, price, currency, source, status, extraction_method, fetch_method)
 		VALUES (gen_random_uuid(), $1, $2, $3, 'worker_check', 'success', $4, NULLIF($5, ''))
 	`, id, newPrice, newCurrency, extractionMethod, fetchMethod)
@@ -566,15 +595,11 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 	// from, so the rule no longer describes how the tracker reads. Dropping it keeps the
 	// admin's "how this resolves" badge honest, and lets the tracker be re-detected from
 	// scratch — on a WooCommerce shop that means picking up its Store API endpoint.
-	if isSearchFallbackRuleType(extractor.RuleType(extractionRuleJSON)) && !isSearchFallbackRuleType(extractionMethod) {
-		pool.Exec(ctx, `UPDATE trackers SET extraction_rule = NULL, updated_at = now() WHERE id = $1`, id)
-		log.Info().
-			Str("tracker_id", id).
-			Str("resolved_by", extractionMethod).
-			Msg("cleared stale search-fallback rule after a cheaper method resolved the tracker")
+	if len(learned) == 0 && isSearchFallbackRuleType(extractor.RuleType(extractionRuleJSON)) && !isSearchFallbackRuleType(extractionMethod) {
+		batch.Queue(`UPDATE trackers SET extraction_rule = NULL, updated_at = now() WHERE id = $1`, id)
 	}
 
-	pool.Exec(ctx, `
+	batch.Queue(`
 		INSERT INTO stock_points (id, tracker_id, stock_status, source, status)
 		VALUES (gen_random_uuid(), $1, $2, 'worker_check', 'success')
 	`, id, stockStatus)
@@ -587,8 +612,10 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 	// omit it from the notification (see notifier.go's price_changed_first template).
 	isFirstChange := previousPrice == nil
 
-	pool.Exec(ctx, `
+	batch.Queue(`
 		UPDATE trackers SET
+			pending_price = NULL, pending_price_at = NULL,
+			extraction_rule = COALESCE($5::jsonb, extraction_rule),
 			previous_price = current_price,
 			current_price = $2,
 			previous_stock_status = current_stock_status,
@@ -600,14 +627,14 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 			manual_check_pending = false,
 			updated_at = now()
 		WHERE id = $1
-	`, id, newPrice, stockStatus, checkInterval)
+	`, id, newPrice, stockStatus, checkInterval, learned)
 
 	if prevPrice != nil && *prevPrice != newPrice {
 		var oldPriceParam *float64
 		if !isFirstChange {
 			oldPriceParam = prevPrice
 		}
-		pool.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO notifications (id, user_id, tracker_id, type, old_price, new_price, currency, status)
 			SELECT gen_random_uuid(), user_id, $1, 'price_changed', $2, $3, $4, 'pending'
 			FROM trackers WHERE id = $1
@@ -615,19 +642,14 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 	} else if manualCheck {
 		// A manual check promises the admin a result either way; the price_changed
 		// notification above covers the changed case.
-		pool.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO notifications (id, user_id, tracker_id, type, new_price, currency, status)
 			SELECT gen_random_uuid(), user_id, $1, 'manual_check_ok', $2, $3, 'pending'
 			FROM trackers WHERE id = $1
 		`, id, newPrice, newCurrency)
 	}
 
-	// stockStatus/stock_points above are just incidental telemetry — most price
-	// extractors (JSON-LD in particular) read an availability field alongside price
-	// whether the user asked for it or not. This is a price tracker: deliberately not
-	// comparing against previous_stock_status here, unlike processStockTracker, so a
-	// user who only asked to track price never gets a "back in stock" notification.
-	log.Info().Str("tracker_id", id).Float64("price", newPrice).Msg("tracker checked successfully")
+	return pool.SendBatch(ctx, &batch).Close()
 }
 
 // extractTrackerPrice returns (price, currency, stockStatus, extractionMethod,
@@ -635,9 +657,32 @@ func processTracker(ctx context.Context, pool *pgxpool.Pool, rend *renderer.Rend
 // meaningful when a PageFetcher tier actually produced the page body — it's "" for the
 // css_text and search-fallback paths, where extraction_method already fully describes
 // how the price was obtained.
-func extractTrackerPrice(ctx context.Context, rend *renderer.Renderer, fetcher *extractor.PageFetcher,
+func extractTrackerPrice(review *priceReview, ctx context.Context, rend *renderer.Renderer, fetcher *extractor.PageFetcher,
 	attr *extractor.AttributeExtractor, generic *extractor.GenericExtractor, searchFallback extractor.Extractor,
 	url string, extractionRuleJSON []byte, fallbackCurrency string, referencePrice *float64) (float64, string, string, string, string, error) {
+	if extractor.RuleType(extractionRuleJSON) == extractor.ProductJSON {
+		method := extractor.FetchMethodRender
+		if !extractor.NetworkRule(extractionRuleJSON) {
+			review.data.HTML, method, _ = fetcher.Fetch(url)
+		}
+		result := review.discover(ctx, rend, url, extractionRuleJSON, true)
+		if result == nil && extractor.NetworkRule(extractionRuleJSON) {
+			review.data.HTML, method, _ = fetcher.Fetch(url)
+			result = review.discover(ctx, nil, url, extractionRuleJSON, false)
+		}
+		if result == nil {
+			return 0, "", "", "", "", fmt.Errorf("verified product JSON no longer available")
+		}
+		if extractor.NetworkRule(review.rule) {
+			method = extractor.FetchMethodRender
+		}
+		p, c, s, m, err := finalizePriceResult(result, fallbackCurrency, referencePrice)
+		return p, c, s, m, method, err
+	}
+	if result := extractor.HMPrice(ctx, url); result != nil {
+		p, c, s, m, err := finalizePriceResult(result, fallbackCurrency, referencePrice)
+		return p, c, s, m, "", err
+	}
 
 	ruleType := extractor.RuleType(extractionRuleJSON)
 	if shops.IsHebeURL(url) {
@@ -771,14 +816,22 @@ func extractTrackerPrice(ctx context.Context, rend *renderer.Renderer, fetcher *
 				return price, fallbackCurrency, "unknown", "css_text", "", nil
 			}
 			price, err := priceFromCSSRule(ctx, rend, url, rule, referencePrice)
-			if err != nil {
-				return 0, "", "", "", "", err
+			if err == nil {
+				return price, fallbackCurrency, "unknown", "css_text", extractor.FetchMethodRender, nil
 			}
-			return price, fallbackCurrency, "unknown", "css_text", extractor.FetchMethodRender, nil
+			// A removed selector falls through to structured discovery.
 		}
 	}
 
 	body, fetchMethod, err := fetcher.Fetch(url)
+	review.data.HTML = body
+	if result := review.discover(ctx, rend, url, nil, err != nil || !extractor.HasStructuredPrice(body, url)); result != nil {
+		if extractor.NetworkRule(review.rule) {
+			fetchMethod = extractor.FetchMethodRender
+		}
+		p, c, s, m, e := finalizePriceResult(result, fallbackCurrency, referencePrice)
+		return p, c, s, m, fetchMethod, e
+	}
 	if err != nil {
 		// The page itself is unreachable (bot-blocked, timed out, ...), so no
 		// HTML-based extractor can help. Search fallbacks do not need the page's
@@ -1058,6 +1111,7 @@ func handleExtractionError(ctx context.Context, pool *pgxpool.Pool, id, errMsg s
 
 	pool.Exec(ctx, `
 		UPDATE trackers SET
+			pending_price=NULL,pending_price_at=NULL,
 			consecutive_errors = $2,
 			last_error = $3,
 			last_checked_at = now(),

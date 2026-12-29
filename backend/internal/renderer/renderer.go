@@ -86,13 +86,14 @@ type browserSession struct {
 }
 
 type PriceBlockCandidate struct {
-	Selector           string `json:"selector"`
-	ScreenshotSelector string `json:"screenshot_selector"`
-	Text               string `json:"text"`
-	PriceText          string `json:"price_text"`
-	PriceTokenIndex    int    `json:"price_token_index"`
-	Title              string `json:"title"`
-	TotalFound         int    `json:"total_found"`
+	PriceData          PriceData `json:"-"`
+	Selector           string    `json:"selector"`
+	ScreenshotSelector string    `json:"screenshot_selector"`
+	Text               string    `json:"text"`
+	PriceText          string    `json:"price_text"`
+	PriceTokenIndex    int       `json:"price_token_index"`
+	Title              string    `json:"title"`
+	TotalFound         int       `json:"total_found"`
 }
 
 // BrowserDiagnostics exposes only non-sensitive browser state. Cookie values and
@@ -520,6 +521,9 @@ func usesLegacyRenderer(hostname string) bool {
 }
 
 func (r *Renderer) Render(ctx context.Context, url string, waitTime time.Duration) (string, error) {
+	return r.render(ctx, url, waitTime, nil)
+}
+func (r *Renderer) render(parent context.Context, url string, waitTime time.Duration, data *PriceData) (string, error) {
 	session, release, err := r.acquire(url)
 	if err != nil {
 		return "", err
@@ -537,6 +541,14 @@ func (r *Renderer) Render(ctx context.Context, url string, waitTime time.Duratio
 		defer session.skipMedia.Store(false)
 	}
 
+	if parent != nil {
+		stop := context.AfterFunc(parent, cancel)
+		defer stop()
+	}
+	if data != nil {
+		collect := watchPrices(ctx, url)
+		defer func() { data.Responses = collect() }()
+	}
 	var html string
 	tasks := []chromedp.Action{
 		r.prepare(session),
@@ -656,6 +668,7 @@ func (r *Renderer) FindPriceBlock(ctx context.Context, url, price string, index 
 	defer cancel()
 
 	var candidate PriceBlockCandidate
+	collect := watchPrices(ctx, url)
 	var screenshot []byte
 	priceJSON, _ := json.Marshal(price)
 
@@ -1002,6 +1015,13 @@ func (r *Renderer) FindPriceBlock(ctx context.Context, url, price string, index 
 		return nil, nil, err
 	}
 	_ = r.saveProfileCookies(ctx, url)
+	if index == 0 {
+		candidate.PriceData.Responses = collect()
+		var page string
+		if chromedp.Run(ctx, chromedp.Evaluate("document.documentElement.outerHTML", &page)) == nil {
+			candidate.PriceData.HTML = []byte(page)
+		}
+	}
 	if candidate.Selector == "" {
 		return &candidate, nil, fmt.Errorf("price block not found; title=%q text=%q total_found=%d", candidate.Title, candidate.Text, candidate.TotalFound)
 	}

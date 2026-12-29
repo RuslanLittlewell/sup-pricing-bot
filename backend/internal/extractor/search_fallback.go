@@ -1,7 +1,9 @@
 package extractor
 
 import (
+	"context"
 	"fmt"
+	"os"
 
 	"github.com/littlewell/price-tracker/internal/proxypool"
 )
@@ -43,6 +45,13 @@ func (c fallbackChain) Domain() string { return "*search_fallback" }
 
 func (c fallbackChain) Extract(html []byte, pageURL string) (*ExtractionResult, error) {
 	empty := &ExtractionResult{Candidates: []PriceCandidate{}}
+	// Snippets can refer to another color or market.
+	if hmPLArticle(pageURL) != "" && os.Getenv("GEMINI_API_KEY") != "" {
+		if result := HMPrice(context.Background(), pageURL); result != nil {
+			return result, nil
+		}
+		return empty, nil
+	}
 	var lastErr error
 	for _, extractor := range c.extractors {
 		result, err := extractor.Extract(html, pageURL)
