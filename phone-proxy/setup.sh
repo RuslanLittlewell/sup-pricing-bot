@@ -4,6 +4,8 @@
 #   ./setup.sh keys    create the phone's key and password and add them to .env
 #   ./setup.sh bundle  build dist/ for the phone (deploy the server first), and copy it to
 #                      the phone if one is connected over USB
+#   ./setup.sh ssh     copy the SSH server's installer and this computer's public key to the
+#                      phone (SSH_PUBKEY, by default ~/.ssh/id_ed25519.pub)
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -71,8 +73,19 @@ CONFIG
   echo "Then remove the copy, which includes the key:  adb shell rm -r $PHONE_DIR"
 }
 
+ssh_server() {
+  local pubkey="${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
+  ssh-keygen -lf "$pubkey" >/dev/null
+  adb shell "rm -rf $PHONE_DIR && mkdir -p $PHONE_DIR"
+  adb push install-ssh.sh "$PHONE_DIR/install-ssh.sh"
+  adb push "$pubkey" "$PHONE_DIR/owner.pub"
+  adb shell "chmod 755 $PHONE_DIR && chmod 644 $PHONE_DIR/*"
+  echo "Copied. In Termux on the phone, run:  sh $PHONE_DIR/install-ssh.sh"
+}
+
 case "${1:-}" in
   keys) keys ;;
   bundle) bundle ;;
-  *) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  ssh) ssh_server ;;
+  *) sed -n '2,8p' "$(basename "$0")" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

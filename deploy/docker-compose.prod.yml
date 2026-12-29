@@ -94,6 +94,8 @@ services:
       PHONE_PROXY_PUBKEY: ${PHONE_PROXY_PUBKEY:-}
     ports:
       - "${PHONE_GATEWAY_PORT:-22022}:2222"
+      # The phone's own SSH server, for the owner. Only from this machine: ssh -J.
+      - "127.0.0.1:${PHONE_SSH_PORT:-22023}:8022"
     volumes:
       - phone_gateway_keys:/keys
 

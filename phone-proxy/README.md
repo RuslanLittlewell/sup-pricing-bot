@@ -8,9 +8,10 @@ bot containers -> phone-gateway:1080 -> SSH tunnel -> phone-exit on the phone ->
 ```
 
 The phone connects to the server, so nothing has to be opened on the home router. The
-`phone-gateway` container accepts only the phone's key, and all that key can do is publish
-the proxy inside the Compose network. The program on the phone (`backend/cmd/phone-exit`)
-refuses private addresses, so a link sent to the bot can't reach devices on the home Wi-Fi.
+`phone-gateway` container accepts only the phone's key, and all that key can do is
+publish the proxy, and the phone's own SSH server, inside the Compose network. The
+program on the phone (`backend/cmd/phone-exit`) refuses private addresses, so a link
+sent to the bot can't reach devices on the home Wi-Fi.
 
 The worker checks the phone every 3 minutes. While it is offline, the bot works as it does
 without a residential proxy.
@@ -31,6 +32,18 @@ without a residential proxy.
 
 Keep the phone on Wi-Fi and on a charger. On mobile data the proxy also works, but browser
 renders use a lot of traffic.
+
+## Logging in to the phone
+
+Optional: an SSH server on the phone, for using it as a small server.
+
+1. On the computer: `./setup.sh ssh`. It copies your public key to the phone.
+2. In Termux: `sh /data/local/tmp/pricebot-phone/install-ssh.sh`. It should end with "Done".
+3. On the computer: `adb shell rm -r /data/local/tmp/pricebot-phone`.
+
+At home, connect over Wi-Fi: `ssh -p 8022 <phone's address>`. Elsewhere, go through the
+server: `ssh -J root@<server> -p 22023 127.0.0.1`. The user name doesn't matter, and only
+keys are accepted. Port 22023 is open only on the server itself, not to the internet.
 
 ## Problems
 

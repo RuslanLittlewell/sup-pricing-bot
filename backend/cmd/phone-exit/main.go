@@ -4,6 +4,7 @@
 // The phone can't be reached from outside, so it connects out: it opens an SSH connection
 // to the phone-gateway container on the server and asks it to listen on :1080. Whatever
 // the bot sends to that port arrives here through the tunnel and goes out from the phone.
+// The same connection carries the owner's own SSH sessions to the phone.
 // See phone-proxy/README.md.
 package main
 
@@ -24,6 +25,13 @@ import (
 
 // listenAddress is what phone-proxy/sshd_config permits and the bot's proxy pool dials.
 const listenAddress = "0.0.0.0:1080"
+
+// The phone's own SSH server and where the gateway offers it, so the owner can log in away
+// from home. Without an SSH server on the phone, connections there are simply closed.
+const (
+	sshListenAddress = "0.0.0.0:8022"
+	sshTarget        = "127.0.0.1:8022"
+)
 
 func main() {
 	gateway := mustEnv("GATEWAY")
@@ -117,6 +125,14 @@ func runTunnel(gateway string, sshConfig *ssh.ClientConfig, server *proxyServer)
 	defer listener.Close()
 	log.Printf("connected to %s", gateway)
 
+	// Not worth losing the proxy over: a gateway set up earlier doesn't permit this port.
+	if sshListener, err := client.Listen("tcp", sshListenAddress); err != nil {
+		log.Printf("no SSH through the gateway: %v", err)
+	} else {
+		defer sshListener.Close()
+		go forward(sshListener, sshTarget)
+	}
+
 	// A phone switching networks leaves a connection that looks alive but goes nowhere.
 	go func() {
 		for {
@@ -134,6 +150,24 @@ func runTunnel(gateway string, sshConfig *ssh.ClientConfig, server *proxyServer)
 			return err
 		}
 		go server.serve(conn)
+	}
+}
+
+// forward passes every connection to one fixed address until the listener closes.
+func forward(listener net.Listener, target string) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer conn.Close()
+			targetConn, err := net.DialTimeout("tcp", target, 5*time.Second)
+			if err != nil {
+				return
+			}
+			pipe(conn, conn, targetConn)
+		}()
 	}
 }
 
