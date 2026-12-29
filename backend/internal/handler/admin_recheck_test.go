@@ -16,7 +16,7 @@ import (
 )
 
 // Skipped unless TEST_DATABASE_URL points at a scratch Postgres (see
-// cmd/worker/trial_expiry_test.go for a one-line container to run).
+// cmd/worker/plan_expiry_test.go for a one-line container to run).
 func newRecheckTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")

@@ -81,6 +81,24 @@ services:
       retries: 5
       start_period: 15s
 
+  phone-gateway:
+    # Where the owner's Android phone connects to act as a residential proxy (see
+    # phone-proxy/README.md). The proxy itself is phone-gateway:1080, reachable only from
+    # this Compose network; the published port accepts only the phone's SSH key.
+    build:
+      context: ../phone-proxy
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      PHONE_PROXY_PUBKEY: ${PHONE_PROXY_PUBKEY:-}
+    ports:
+      - "${PHONE_GATEWAY_PORT:-22022}:2222"
+      # The phone's own SSH server, for the owner. Only from this machine: ssh -J.
+      - "127.0.0.1:${PHONE_SSH_PORT:-22023}:8022"
+    volumes:
+      - phone_gateway_keys:/keys
+
   backend:
     build:
       context: ../backend
@@ -221,3 +239,4 @@ volumes:
   caddy_config:
   uptime_kuma_data:
   browser_profiles:
+  phone_gateway_keys:

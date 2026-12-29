@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 
@@ -92,7 +94,10 @@ func main() {
 	// tracker/notification ticks would delay them.
 	go runProxyPoolRefresher(ctx, pool, log)
 	go runGeonodeFetcher(ctx, pool, log)
-	go runTrialExpiry(ctx, pool, log)
+	if cfg.PhoneProxyPassword != "" {
+		go runPhoneProxyMonitor(ctx, proxyStore, cfg, log)
+	}
+	go runPlanExpiry(ctx, pool, log)
 	go rend.RunProfileJanitor(ctx, func(ctx context.Context) ([]string, error) {
 		return db.ActiveTrackerURLs(ctx, pool)
 	}, log)
@@ -149,51 +154,55 @@ func runProxyPoolRefresher(ctx context.Context, pool *pgxpool.Pool, log zerolog.
 	}
 }
 
-// runTrialExpiry retires trials that have run their 14 days. getPlanLimits already treats
-// an elapsed expires_at as Free when it resolves a user's *effective* plan, so quotas stop
-// applying on their own — but two things don't follow from that on their own, and this job
-// is what makes them happen:
+// runPlanExpiry retires trials and paid subscriptions that have run out. getPlanLimits
+// already treats an elapsed expires_at as Free when it resolves a user's *effective* plan,
+// so quotas stop applying on their own — but two things don't follow from that on their
+// own, and this job is what makes them happen:
 //
-//   - user_plans.plan_code keeps saying 'trial' forever, so anything reading the stored
-//     value rather than the effective one (the admin dashboard, for one) shows a plan the
-//     user no longer has.
-//   - trackers created under the trial's larger allowance stay active past it. Nothing
-//     re-checks the limit after signup, so an expired trial would otherwise keep running
-//     more trackers than Free permits, indefinitely.
-//
-// Deliberately scoped to trials. A lapsed *paid* subscription looks identical in the data
-// but isn't the same situation: Tribute renewals arrive by webhook, so an expires_at that
-// has just passed can simply mean the renewal is a few minutes behind, and completing a
-// paying customer's trackers over that would be a bad trade.
-func runTrialExpiry(ctx context.Context, pool *pgxpool.Pool, log zerolog.Logger) {
-	expireTrials(ctx, pool, log)
+//   - user_plans.plan_code keeps naming the old plan forever, so anything reading the
+//     stored value rather than the effective one (the admin dashboard, for one) shows a
+//     plan the user no longer has.
+//   - trackers created under the plan's larger allowance stay active, and keep its faster
+//     interval, past it. Nothing re-checks the limit after signup, so one paid month would
+//     otherwise buy Pro-sized tracking indefinitely.
+func runPlanExpiry(ctx context.Context, pool *pgxpool.Pool, log zerolog.Logger) {
+	expirePlans(ctx, pool, log)
 
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			expireTrials(ctx, pool, log)
+			expirePlans(ctx, pool, log)
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func expireTrials(ctx context.Context, pool *pgxpool.Pool, log zerolog.Logger) {
-	rows, err := pool.Query(ctx, `
-		SELECT user_id FROM user_plans
-		WHERE plan_code = 'trial' AND expires_at IS NOT NULL AND expires_at <= now()
-	`)
+// lapsedPlan is the SQL condition on user_plans for a plan that is over. A subscription
+// that is meant to renew gets 3 more days first: the renewal's update can arrive late, and
+// a user short on Stars needs time to top up, so completing a paying customer's trackers
+// the minute expires_at passes would be a bad trade. A trial, a cancelled subscription and
+// a refunded one have no renewal to wait for.
+const lapsedPlan = `
+	plan_code IN (SELECT code FROM plans WHERE is_paid OR code = 'trial')
+	AND expires_at <= now() - CASE
+		WHEN plan_code = 'trial' OR status IN ('cancelled', 'refunded') THEN interval '0'
+		ELSE interval '3 days'
+	END`
+
+func expirePlans(ctx context.Context, pool *pgxpool.Pool, log zerolog.Logger) {
+	rows, err := pool.Query(ctx, `SELECT user_id FROM user_plans WHERE `+lapsedPlan)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to query expired trials")
+		log.Error().Err(err).Msg("failed to query expired plans")
 		return
 	}
 	var userIDs []string
 	for rows.Next() {
 		var userID string
 		if err := rows.Scan(&userID); err != nil {
-			log.Error().Err(err).Msg("failed to scan expired trial row")
+			log.Error().Err(err).Msg("failed to scan expired plan row")
 			rows.Close()
 			return
 		}
@@ -201,27 +210,27 @@ func expireTrials(ctx context.Context, pool *pgxpool.Pool, log zerolog.Logger) {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		log.Error().Err(err).Msg("failed to read expired trials")
+		log.Error().Err(err).Msg("failed to read expired plans")
 		return
 	}
 
 	for _, userID := range userIDs {
-		completed, err := expireTrialForUser(ctx, pool, userID)
+		completed, err := expirePlanForUser(ctx, pool, userID)
 		if err != nil {
 			// Per-user so one failure doesn't strand the rest; the next tick retries it.
-			log.Error().Err(err).Str("user_id", userID).Msg("failed to expire trial")
+			log.Error().Err(err).Str("user_id", userID).Msg("failed to expire plan")
 			continue
 		}
 		log.Info().
 			Str("user_id", userID).
 			Int("trackers_completed", completed).
-			Msg("trial expired, user moved to free plan")
+			Msg("plan expired, user moved to free plan")
 	}
 }
 
-// expireTrialForUser downgrades one user and completes whatever no longer fits, in a single
-// transaction so a user can't be left on Free with the trial's tracker count still active.
-func expireTrialForUser(ctx context.Context, pool *pgxpool.Pool, userID string) (int, error) {
+// expirePlanForUser downgrades one user and completes whatever no longer fits, in a single
+// transaction so a user can't be left on Free with the old plan's tracker count still active.
+func expirePlanForUser(ctx context.Context, pool *pgxpool.Pool, userID string) (int, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -229,22 +238,29 @@ func expireTrialForUser(ctx context.Context, pool *pgxpool.Pool, userID string) 
 	defer tx.Rollback(ctx)
 
 	// plan_code moves to 'free' while expires_at is left as it stands: it is the only
-	// record of when the trial actually ended, and the row no longer satisfies
+	// record of when the plan actually ended, and the row no longer satisfies
 	// getPlanLimits' "not yet expired" test either way, so Free applies regardless.
-	tag, err := tx.Exec(ctx, `
-		UPDATE user_plans SET plan_code = 'free', status = 'expired', updated_at = now()
-		WHERE user_id = $1 AND plan_code = 'trial' AND expires_at IS NOT NULL AND expires_at <= now()
-	`, userID)
+	// stars_charge_id stays too: a renewal that failed for lack of Stars can still go
+	// through after a top-up, and buying another plan has to be able to cancel it.
+	var endedPlan string
+	err = tx.QueryRow(ctx, `
+		WITH ended AS (
+			SELECT user_id, plan_code FROM user_plans WHERE user_id = $1 AND `+lapsedPlan+` FOR UPDATE
+		)
+		UPDATE user_plans up SET plan_code = 'free', status = 'expired', updated_at = now()
+		FROM ended WHERE up.user_id = ended.user_id
+		RETURNING ended.plan_code
+	`, userID).Scan(&endedPlan)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Another worker got there first, or a renewal came in. Nothing to do either way.
+		return 0, tx.Commit(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
-		// Another worker got there first. Nothing to do, and nothing to complete either.
-		return 0, tx.Commit(ctx)
-	}
 
 	// Keep the oldest trackers and complete the surplus: the ones added last are the ones
-	// the trial's larger allowance made room for. Ordering is fully determined (id breaks
+	// the plan's larger allowance made room for. Ordering is fully determined (id breaks
 	// created_at ties) so a retry after a partial failure picks the same trackers.
 	rows, err := tx.Query(ctx, `
 		WITH allowance AS (
@@ -277,17 +293,69 @@ func expireTrialForUser(ctx context.Context, pool *pgxpool.Pool, userID string) 
 		return 0, err
 	}
 
+	// What stays active goes back to Free's scan interval.
+	if _, err := tx.Exec(ctx, `
+		UPDATE trackers t SET check_interval_minutes = p.check_interval_minutes, updated_at = now()
+		FROM plans p WHERE p.code = 'free' AND t.user_id = $1 AND t.status = 'active'
+	`, userID); err != nil {
+		return 0, err
+	}
+
+	notifType := "plan_expired"
+	if endedPlan == "trial" {
+		notifType = "trial_expired"
+	}
 	for _, id := range completedIDs {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO notifications (id, user_id, tracker_id, type, status)
-			SELECT gen_random_uuid(), user_id, $1, 'trial_expired', 'pending'
+			SELECT gen_random_uuid(), user_id, $1, $2, 'pending'
 			FROM trackers WHERE id = $1
-		`, id); err != nil {
+		`, id, notifType); err != nil {
 			return 0, err
 		}
 	}
 
 	return len(completedIDs), tx.Commit(ctx)
+}
+
+// runPhoneProxyMonitor keeps the owner's phone (phone-proxy/) in the pool as a residential
+// proxy. A phone drops off and returns with its Wi-Fi, so it is checked every few minutes
+// instead of waiting for the hourly sweep, and re-added each time in case "delete dead
+// proxies" removed it while it was away.
+func runPhoneProxyMonitor(ctx context.Context, store *proxypool.Store, cfg *config.Config, log zerolog.Logger) {
+	entry := proxypool.ManualEntry{
+		Address:     cfg.PhoneProxyAddress,
+		Username:    "phone",
+		Password:    cfg.PhoneProxyPassword,
+		NetworkType: "residential",
+		Provider:    "phone",
+	}
+	wasAlive := false
+	check := func() {
+		alive, err := store.AddAndCheck(ctx, entry)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Error().Err(err).Msg("failed to check the phone proxy")
+			}
+			return
+		}
+		if alive != wasAlive {
+			log.Info().Bool("alive", alive).Msg("phone proxy changed state")
+			wasAlive = alive
+		}
+	}
+	check()
+
+	ticker := time.NewTicker(3 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			check()
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // runGeonodeFetcher pulls geonode.com's free public proxy list into the pool hourly (see
