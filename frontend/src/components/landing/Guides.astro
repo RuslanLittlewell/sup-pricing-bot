@@ -1,0 +1,23 @@
+---
+import { localizePath, useAstroTranslations } from "@/i18n";
+import { guides } from "@/i18n/guides";
+const { lang, t } = useAstroTranslations(Astro.url);
+const { current } = Astro.props;
+---
+
+<section class="bg-slate-50 py-12 md:py-16" aria-labelledby="guides-title">
+  <div class="mx-auto max-w-6xl px-6">
+    <h2 id="guides-title" class="mb-6 text-2xl font-semibold text-slate-900 md:text-3xl">
+      {t(current ? "guides.more" : "guides.title")}
+    </h2>
+    <ul class="grid gap-x-12 md:grid-cols-2">
+      {guides.filter(g => g.slug !== current).map(g => (
+        <li class="border-b border-slate-200">
+          <a class="flex items-center justify-between gap-4 py-4 font-medium text-blue-800 hover:underline" href={localizePath(lang, `/${g.slug}/`)}>
+            {g.content[lang][0]} <span aria-hidden="true">→</span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  </div>
+</section>

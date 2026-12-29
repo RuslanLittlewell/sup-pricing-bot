@@ -15,36 +15,13 @@ const slides = [
   "/flow/s5-portrait.webp",
 ];
 
-const steps = [
-  {
-    n: "01",
-    titleKey: "howItWorks.step1.title",
-    title: "Send a link",
-    textKey: "howItWorks.step1.text",
-    text: "Paste any product page link to the SurPrice Bot.",
-  },
-  {
-    n: "02",
-    titleKey: "howItWorks.step2.title",
-    title: "The bot finds the product",
-    textKey: "howItWorks.step2.text",
-    text: "SurPrice Bot reads the page, saves the current price and starts checking it on a schedule.",
-  },
-  {
-    n: "03",
-    titleKey: "howItWorks.step3.title",
-    title: "Enter the price",
-    textKey: "howItWorks.step3.text",
-    text: "Get a screenshot confirming we're tracking the right price.",
-  },
-  {
-    n: "04",
-    titleKey: "howItWorks.step4.title",
-    title: "Get notified — and buy",
-    textKey: "howItWorks.step4.text",
-    text: "Receive a Telegram message the moment the price drops or the item is back in stock, and buy at the right time.",
-  },
-];
+const steps = [1, 2, 3, 4].map(number => ({
+  n: String(number).padStart(2, "0"),
+  titleKey: `howItWorks.step${number}.title`,
+  title: t(`howItWorks.step${number}.title`),
+  textKey: `howItWorks.step${number}.text`,
+  text: t(`howItWorks.step${number}.text`),
+}));
 ---
 
 <section class="relative bg-white py-20 lg:py-32">

@@ -8,9 +8,10 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
+    "check:seo": "node scripts/check-seo.mjs",
     "preview": "astro preview",
     "astro": "astro",
-    "deploy": "astro build && wrangler deploy"
+    "deploy": "astro build && npm run check:seo && wrangler deploy"
   },
   "dependencies": {
     "@astrojs/react": "^6.0.0",

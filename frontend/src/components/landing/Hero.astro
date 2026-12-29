@@ -14,13 +14,13 @@ const { t } = useAstroTranslations(Astro.url);
       <div class="grid w-full items-center gap-12 lg:grid-cols-[1.2fr_0.8fr]">
         <div class="max-w-[560px] pt-8 lg:pt-0">
           <h1
-            class="text-[44px] font-bold leading-[1] tracking-tight text-slate-900 sm:text-[58px] lg:text-[60px]"
+            class="text-[clamp(1.75rem,8vw,3.5rem)] font-bold leading-[1.08] tracking-tight text-slate-900 [overflow-wrap:anywhere] lg:text-[clamp(2.5rem,4vw,3.5rem)]"
           >
             {t("hero.title")}
           </h1>
 
           <p
-            class="mt-7 max-w-[540px] text-[21px] leading-[1.45] text-slate-500 sm:text-[24px]"
+            class="mt-7 max-w-[540px] text-lg leading-relaxed text-slate-600 sm:text-xl"
           >
             {t("hero.subtitle")}
           </p>
@@ -65,7 +65,9 @@ const { t } = useAstroTranslations(Astro.url);
           <div class="text-center text-lg font-medium text-slate-300">
             <Image
               src="/images/slider-placeholder.avif"
-              alt="SurPrice Bot Telegram price tracking notifications"
+              alt={t("hero.alt")}
+              loading="eager"
+              fetchpriority="high"
               width="300"
               height="400"
             />

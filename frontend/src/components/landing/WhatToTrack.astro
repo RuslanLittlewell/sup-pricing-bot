@@ -1,4 +1,6 @@
 ---
+import { stores } from "@/lib/stores";
+import ProductPromos from "./ProductPromos.astro";
 import EyebrowLabel from "../shared/EyebrowLabel.astro";
 import FeatureCard from "../shared/FeatureCard.astro";
 import LightRays from "../shared/LightRays.astro";
@@ -16,26 +18,6 @@ const items = [
   { key: "whattotrack.item6", text: "Competitor prices for online sellers" },
 ];
 
-const stores = [
-  "swatch.com",
-  "Zara.com",
-  "Cartier.com",
-  "Massimodutti.com",
-  "Zalando.pl",
-  "Onliner.by",
-  "AboutYou.pl",
-  "Reserved.com",
-  "Housebrand.com",
-  "Cropp.com",
-  "Sinsay.com",
-  "Empik.com",
-  "Nike.com",
-  "Wakacje.pl",
-  "Lamoda.pl",
-  "Stradivarius.com",
-  "Strauss.com",
-  "Mango.com",
-];
 ---
 
 <section class="relative overflow-hidden bg-gradient-to-r from-[#6A5AF9] to-[#049fff] py-16 lg:py-24">
@@ -94,5 +76,6 @@ const stores = [
         </div>
       </div>
     </div>
+    <ProductPromos />
   </div>
 </section>

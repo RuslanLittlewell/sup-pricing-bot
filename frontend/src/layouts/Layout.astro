@@ -30,7 +30,7 @@ const {
 
 const site = Astro.site ?? new URL("https://surpricebot.com");
 // Same page in every language, e.g. "/" for "/", "/ru/" and "/pl/".
-const basePath = stripLang(Astro.url.pathname) || "/";
+const basePath = stripLang(Astro.url.pathname).replace(/\/?$/, "/");
 const isHome = basePath === "/";
 const urlFor = (l: (typeof languages)[number]) => new URL(localizePath(l, basePath), site).toString();
 const canonicalURL = urlFor(lang);
@@ -61,13 +61,10 @@ const softwareAppJsonLd = {
   inLanguage: [...languages],
   isAccessibleForFree: true,
   featureList: [
-    "Price drop alerts in Telegram",
-    "Back-in-stock and availability alerts",
-    "Screenshot confirmation of the tracked price",
-    "Competitor price monitoring for sellers",
-    "Free plan: 3 trackers checked every 5 hours",
-    "Basic plan: 10 trackers checked every 2.5 hours",
-    "Pro plan: 25 trackers checked every hour",
+    t("info.card1.title"),
+    t("info.card2.title"),
+    t("info.card3.text"),
+    t("faq.a6"),
   ],
   offers: {
     "@type": "Offer",
@@ -81,8 +78,8 @@ const webSiteJsonLd = {
   "@context": "https://schema.org",
   "@type": "WebSite",
   name: "SurPrice Bot",
-  url: canonicalURL,
-  inLanguage: lang,
+  url: homeURL,
+  inLanguage: [...languages],
 };
 ---
 
@@ -93,7 +90,7 @@ const webSiteJsonLd = {
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     {
       isHome && lang === defaultLang && !noindex && (
-        // Visitors who picked (or whose browser prefers) Russian/Polish land on their
+        // Visitors who explicitly picked Russian/Polish land on their
         // language. Runs before paint; crawlers get the English page plus hreflang.
         <script is:inline>
           (function () {
@@ -101,8 +98,7 @@ const webSiteJsonLd = {
               var params = new URLSearchParams(location.search);
               var target =
                 params.get("lang") ||
-                localStorage.getItem("surprice-language") ||
-                (navigator.language || "").slice(0, 2).toLowerCase();
+                localStorage.getItem("surprice-language");
               if (target !== "ru" && target !== "pl") return;
               params.delete("lang");
               var qs = params.toString();
@@ -153,7 +149,7 @@ const webSiteJsonLd = {
       href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap"
     />
     <script type="application/ld+json" is:inline set:html={JSON.stringify(organizationJsonLd)} />
-    <script type="application/ld+json" is:inline set:html={JSON.stringify(softwareAppJsonLd)} />
+    {isHome && !noindex && <script type="application/ld+json" is:inline set:html={JSON.stringify(softwareAppJsonLd)} />}
     <script type="application/ld+json" is:inline set:html={JSON.stringify(webSiteJsonLd)} />
     <link rel="alternate" type="text/plain" href="/llms.txt" title="LLM-friendly summary" />
     <script
