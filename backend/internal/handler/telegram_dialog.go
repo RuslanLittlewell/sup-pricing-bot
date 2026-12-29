@@ -277,7 +277,13 @@ func tryWooCommercePriceCandidate(ctx context.Context, pool *pgxpool.Pool, tg *t
 		return false
 	}
 	body, _, err := fetchPageWithTimeout(fetcher, productURL, 30*time.Second)
-	if err != nil || !shops.IsWooCommercePage(body) {
+	if err != nil {
+		return false
+	}
+	if !shops.IsWooCommercePage(body) {
+		if result := extractor.DiscoverProduct(renderer.PriceData{HTML: body}, productURL, nil); result != nil {
+			return offerFoundPriceCandidate(ctx, pool, tg, chatID, userID, lang, productURL, "", result, log)
+		}
 		return false
 	}
 	apiURL, ok := shops.WooStoreProductsURL(shops.WPAPIRoot(body), productURL)
@@ -673,6 +679,11 @@ func clearTelegramState(ctx context.Context, pool *pgxpool.Pool, telegramID int6
 }
 
 func sendNextPriceCandidate(ctx context.Context, pool *pgxpool.Pool, tg *telegram.Client, chatID int64, userID, lang, url string, price float64, currency string, index int, log zerolog.Logger, rend *renderer.Renderer, fetcher *extractor.PageFetcher) {
+	if index == 0 {
+		if result := extractor.HMPrice(ctx, url); result != nil && (tryCreateTrackerFromCandidates(ctx, pool, tg, chatID, userID, lang, url, price, currency, "", result, "H&M URL context", log) || offerFoundPriceCandidate(ctx, pool, tg, chatID, userID, lang, url, currency, result, log)) {
+			return
+		}
+	}
 	if rend == nil {
 		SendTelegramMessage(tg, chatID, tr(lang, "search_unavailable"))
 		clearTelegramState(ctx, pool, chatID)
@@ -715,6 +726,13 @@ func sendNextPriceCandidate(ctx context.Context, pool *pgxpool.Pool, tg *telegra
 		Msg("telegram price block search started")
 
 	candidate, screenshot, err := rend.FindPriceBlock(ctx, url, formatPriceForSearch(price), index)
+	if index == 0 && candidate != nil {
+		if result := extractor.DiscoverProduct(candidate.PriceData, url, nil); result != nil {
+			if tryCreateTrackerFromCandidates(ctx, pool, tg, chatID, userID, lang, url, price, currency, extractor.FetchMethodRender, result, "", log) || offerFoundPriceCandidate(ctx, pool, tg, chatID, userID, lang, url, currency, result, log) {
+				return
+			}
+		}
+	}
 	if err != nil {
 		log.Error().Err(err).Str("url", url).Float64("price", price).Int("index", index).Msg("failed to find price block")
 		// The screenshot path failed, but the extraction pipeline (JSON-LD → meta →
